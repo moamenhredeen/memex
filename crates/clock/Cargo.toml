@@ -10,3 +10,6 @@ workspace = true
 [lib]
 path = "src/clock.rs"
 doctest = false
+
+[dependencies]
+smallvec.workspace = true

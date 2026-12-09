@@ -1,3 +1,4 @@
+use smallvec::SmallVec;
 use std::{
     cmp::{self, Ordering},
     fmt,
@@ -47,6 +48,152 @@ pub type Seq = u32;
 pub struct Lamport {
     pub value: Seq,
     pub replica_id: ReplicaId,
+}
+
+/// A [version vector](https://en.wikipedia.org/wiki/Version_vector).
+#[derive(Default, Hash, Eq, PartialEq)]
+pub struct Global {
+    // 4 is chosen as it is the biggest count that does not increase the size of the field itself.
+    // Coincidentally, it also covers all the important non-collab replica ids.
+    values: SmallVec<[u32; 4]>,
+}
+
+impl Clone for Global {
+    fn clone(&self) -> Self {
+        // We manually implement clone to avoid the overhead of SmallVec's clone implementation.
+        // Using `from_slice` is faster than `clone` for SmallVec as we can use our `Copy` implementation of u32.
+        Self {
+            values: SmallVec::from_slice(&self.values),
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.values.clone_from(&source.values);
+    }
+}
+
+impl Global {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Fetches the sequence number for the given replica ID.
+    pub fn get(&self, replica_id: ReplicaId) -> Seq {
+        self.values.get(replica_id.0 as usize).copied().unwrap_or(0) as Seq
+    }
+
+    /// Observe the lamport timestamp.
+    ///
+    /// This sets the current sequence number of the observed replica ID to the maximum of this global's observed sequence and the observed timestamp.
+    pub fn observe(&mut self, timestamp: Lamport) {
+        debug_assert_ne!(timestamp.replica_id, Lamport::MAX.replica_id);
+        if timestamp.value > 0 {
+            let new_len = timestamp.replica_id.0 as usize + 1;
+            if new_len > self.values.len() {
+                self.values.resize(new_len, 0);
+            }
+
+            let entry = &mut self.values[timestamp.replica_id.0 as usize];
+            *entry = cmp::max(*entry, timestamp.value);
+        }
+    }
+
+    /// Join another global.
+    ///
+    /// This observes all timestamps from the other global.
+    #[doc(alias = "synchronize")]
+    pub fn join(&mut self, other: &Self) {
+        if other.values.len() > self.values.len() {
+            self.values.resize(other.values.len(), 0);
+        }
+
+        for (left, right) in self.values.iter_mut().zip(&other.values) {
+            *left = cmp::max(*left, *right);
+        }
+    }
+
+    /// Meet another global.
+    ///
+    /// Sets all unobserved timestamps of this global to the sequences of other and sets all observed timestamps of this global to the minimum observed of both globals.
+    pub fn meet(&mut self, other: &Self) {
+        if other.values.len() > self.values.len() {
+            self.values.resize(other.values.len(), 0);
+        }
+
+        let mut new_len = 0;
+        for (ix, (left, &right)) in self.values.iter_mut().zip(&other.values).enumerate() {
+            match (*left, right) {
+                // left has not observed the replica
+                (0, _) => *left = right,
+                // right has not observed the replica
+                (_, 0) => (),
+                (_, _) => *left = cmp::min(*left, right),
+            }
+            if *left != 0 {
+                new_len = ix + 1;
+            }
+        }
+        if other.values.len() == self.values.len() {
+            // only truncate if other was equal or shorter (which at this point
+            // cant be due to the resize above) to `self` as otherwise we would
+            // truncate the unprocessed tail that is guaranteed to contain
+            // non-null timestamps
+            self.values.truncate(new_len);
+        }
+    }
+
+    pub fn observed(&self, timestamp: Lamport) -> bool {
+        self.get(timestamp.replica_id) >= timestamp.value
+    }
+
+    pub fn observed_any(&self, other: &Self) -> bool {
+        self.iter()
+            .zip(other.iter())
+            .any(|(left, right)| right.value > 0 && left.value >= right.value)
+    }
+
+    pub fn observed_all(&self, other: &Self) -> bool {
+        if self.values.len() < other.values.len() {
+            return false;
+        }
+        self.iter()
+            .zip(other.iter())
+            .all(|(left, right)| left.value >= right.value)
+    }
+
+    pub fn changed_since(&self, other: &Self) -> bool {
+        self.values.len() > other.values.len()
+            || self
+                .values
+                .iter()
+                .zip(other.values.iter())
+                .any(|(left, right)| left > right)
+    }
+
+    pub fn most_recent(&self) -> Option<Lamport> {
+        self.iter().max_by_key(|timestamp| timestamp.value)
+    }
+
+    /// Iterates all replicas observed by this global as well as any unobserved replicas whose ID is lower than the highest observed replica.
+    pub fn iter(&self) -> impl Iterator<Item = Lamport> + '_ {
+        self.values
+            .iter()
+            .enumerate()
+            .map(|(replica_id, seq)| Lamport {
+                replica_id: ReplicaId(replica_id as u16),
+                value: *seq,
+            })
+    }
+}
+
+impl FromIterator<Lamport> for Global {
+    fn from_iter<T: IntoIterator<Item = Lamport>>(locals: T) -> Self {
+        let mut result = Self::new();
+        for local in locals {
+            result.observe(local);
+        }
+        result
+    }
 }
 
 impl Ord for Lamport {
@@ -106,5 +253,18 @@ impl fmt::Debug for Lamport {
         } else {
             write!(f, "Lamport {{{:?}: {}}}", self.replica_id, self.value)
         }
+    }
+}
+
+impl fmt::Debug for Global {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Global {{")?;
+        for timestamp in self.iter().filter(|t| t.value > 0) {
+            if timestamp.replica_id.0 > 0 {
+                write!(f, ", ")?;
+            }
+            write!(f, "{:?}: {}", timestamp.replica_id, timestamp.value)?;
+        }
+        write!(f, "}}")
     }
 }
