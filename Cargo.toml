@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/clock",
     "crates/memex",
+    "crates/rope",
 ]
 default-members = ["crates/memex"]
 
