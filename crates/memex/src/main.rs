@@ -22,3 +22,14 @@ fn main() {
         .detach();
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn test_open_empty_window(cx: &mut TestAppContext) {
+        cx.add_empty_window();
+        assert_eq!(cx.windows().len(), 1);
+    }
+}
